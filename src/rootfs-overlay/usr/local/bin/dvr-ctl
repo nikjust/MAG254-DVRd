@@ -1,0 +1,40 @@
+#!/bin/sh
+FIFO=/var/run/mag-dvrd.cmd
+STATUS=/ram/dvr_status.json
+
+case "$1" in
+    quad|grid)
+        echo "quad" > "$FIFO"
+        ;;
+    cam)
+        echo "cam $2" > "$FIFO"
+        ;;
+    toggle)
+        echo "toggle $2" > "$FIFO"
+        ;;
+    osd)
+        echo "osd $2" > "$FIFO"
+        ;;
+    reload)
+        echo "reload" > "$FIFO"
+        ;;
+    status)
+        cat "$STATUS" 2>/dev/null || echo "Status not available yet"
+        ;;
+    logs)
+        tail -n "${2:-50}" /ram/mag-dvrd.log 2>/dev/null || echo "No log yet"
+        ;;
+    mtd-info)
+        echo "=== /proc/cmdline ==="
+        cat /proc/cmdline
+        echo "=== /proc/mtd ==="
+        cat /proc/mtd
+        echo "=== fw_printenv ==="
+        fw_printenv 2>/dev/null || true
+        ;;
+    *)
+        echo "MAG254-DVRd CLI Control"
+        echo "Usage: dvr-ctl {quad|cam 1..4|toggle 1..4|osd [0|1]|reload|status|logs [N]|mtd-info}"
+        exit 1
+        ;;
+esac

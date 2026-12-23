@@ -1,0 +1,6 @@
+============================================================
+  MAG254-DVRd Custom Linux Firmware v1.0 (4xRTSP DVR Client)
+  Config : /etc/dvr.conf (Web UI: http://<IP>:8080/)
+  Control: dvr-ctl {quad|cam 1..4|osd|reload|status|logs|mtd-info}
+  Backup : nanddump / fw_printenv / /proc/mtd ready
+============================================================

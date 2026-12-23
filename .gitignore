@@ -1,0 +1,23 @@
+# Personal NAND backups (NEVER commit!)
+backups/
+*.mtd
+*.img
+*.dump
+
+# Built firmware binaries & proprietary Infomir recovery images
+output/imageupdate
+output/Bootstrap
+output/recovery_stock/
+tools/mcast/mcast.exe
+tools/mcast/mcsend_64
+
+# Python & build artifacts
+__pycache__/
+*.py[cod]
+*.o
+*.a
+*.so
+*.ppm
+*.log
+.DS_Store
+Thumbs.db

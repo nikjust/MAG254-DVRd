@@ -1030,9 +1030,10 @@ static void hw_play_cam_sub(int pid, int cam_idx, int x, int y, int w, int h,
     uint32_t start_ready_gen = g_hw_evt_gen[pid];
     snprintf(cmd, sizeof(cmd), "vp %d %d %d %d %d\n", pid, vr.x, vr.y, vr.w, vr.h);
     hw_send_line_locked(cmd);
-    /* Use PCR=1 + 200ms buffer for smooth jitter-free playback matching real DVR FPS (e.g. 21-22fps vs 25fps VUI) */
-    int use_bsize = (bsize_ms < 200) ? 200 : bsize_ms;
-    snprintf(cmd, sizeof(cmd), "play %d %s udp://127.0.0.1:%d %d 1 1\n",
+    /* Use PCR=0 (free-running STC, prevents STCLKRV/ffrt ES-buffer deadlock after 2+ min)
+     * with >=250ms buffer + +200ms PTS lead in ts_mux.h for smooth jitter-free playback */
+    int use_bsize = (bsize_ms < 250) ? 250 : bsize_ms;
+    snprintf(cmd, sizeof(cmd), "play %d %s udp://127.0.0.1:%d %d 0 1\n",
              pid, use_sol, HW_UDP_PORT_BASE + pid, use_bsize);
     hw_send_line_locked(cmd);
     pthread_mutex_unlock(&g_hw_mtx);
@@ -1203,9 +1204,9 @@ static void *main_upgrade_thread_fn(void *arg) {
             snprintf(cmd, sizeof(cmd), "fs %d\nvp %d 0 0 %d %d\n",
                      job.target_pid, job.target_pid, g_vid_w, g_vid_h);
             hw_send_line_locked(cmd);
-            /* Use PCR=1 + 250ms buffer on HD so STCLKRV locks to actual DVR FPS (21-22fps) with zero underflow stutter */
+            /* Use PCR=0 (free-running STC, no STCLKRV deadlock) + 250ms buffer + +200ms PTS lead for smooth HD */
             int hd_bsize = (job.bsize_ms < 250) ? 250 : job.bsize_ms;
-            snprintf(cmd, sizeof(cmd), "play %d %s udp://127.0.0.1:%d %d 1 1\n",
+            snprintf(cmd, sizeof(cmd), "play %d %s udp://127.0.0.1:%d %d 0 1\n",
                      job.target_pid, use_sol, HW_UDP_PORT_BASE + job.target_pid, hd_bsize);
             hw_send_line_locked(cmd);
             pthread_mutex_unlock(&g_hw_mtx);
@@ -2156,6 +2157,107 @@ static void write_status_json(const char *ip_str) {
     rename(tmp, g_status_path);
 }
 
+/* ==================== HW UDP Stall Watchdog (/proc/net/udp) ==================== */
+
+static void tune_udp_rmem_default(void) {
+    FILE *f = fopen("/proc/sys/net/core/rmem_default", "w");
+    if (f) {
+        fprintf(f, "524288\n");
+        fclose(f);
+    }
+}
+
+static void check_hw_udp_watchdog(int64_t now) {
+    static unsigned int prev_drops[2] = { 0, 0 };
+    static unsigned int prev_inode[2] = { 0, 0 };
+    static int stall_ticks[2] = { 0, 0 };
+    static int64_t last_recover_ms[2] = { 0, 0 };
+
+    if (g_no_hw_player || g_fb.headless) return;
+    pthread_mutex_lock(&g_hw_mtx);
+    int hw_cnt = g_hw_cnt;
+    int port_cam[2] = { g_hw_port_cam[0], g_hw_port_cam[1] };
+    pthread_mutex_unlock(&g_hw_mtx);
+    if (hw_cnt <= 0) return;
+
+    FILE *f = fopen("/proc/net/udp", "r");
+    if (!f) return;
+
+    unsigned int rxq[2] = { 0, 0 };
+    unsigned int drops[2] = { 0, 0 };
+    unsigned int inode[2] = { 0, 0 };
+    int found[2] = { 0, 0 };
+
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        unsigned int laddr = 0, lport = 0, raddr = 0, rport = 0, st = 0;
+        unsigned int txq = 0, rq = 0, tr = 0, tmw = 0, retx = 0, uid = 0, tmo = 0, ino = 0, ref = 0, drp = 0;
+        unsigned long ptr = 0;
+        if (sscanf(line, " %*d: %x:%x %x:%x %x %x:%x %x:%x %x %u %u %u %u %lx %u",
+                   &laddr, &lport, &raddr, &rport, &st, &txq, &rq,
+                   &tr, &tmw, &retx, &uid, &tmo, &ino, &ref, &ptr, &drp) >= 16) {
+            if (lport == (unsigned int)HW_UDP_PORT_BASE) {
+                rxq[0] = rq; drops[0] = drp; inode[0] = ino; found[0] = 1;
+            } else if (lport == (unsigned int)(HW_UDP_PORT_BASE + 1)) {
+                rxq[1] = rq; drops[1] = drp; inode[1] = ino; found[1] = 1;
+            }
+        }
+    }
+    fclose(f);
+
+    int need_fs_recover = 0;
+    for (int pid = 0; pid < 2 && pid < hw_cnt; pid++) {
+        if (!found[pid] || port_cam[pid] < 0) {
+            stall_ticks[pid] = 0;
+            prev_inode[pid] = 0;
+            prev_drops[pid] = 0;
+            continue;
+        }
+        if (inode[pid] != prev_inode[pid]) {
+            prev_inode[pid] = inode[pid];
+            prev_drops[pid] = drops[pid];
+            stall_ticks[pid] = 0;
+            continue;
+        }
+        unsigned int ddrops = (drops[pid] >= prev_drops[pid]) ? (drops[pid] - prev_drops[pid]) : 0;
+        prev_drops[pid] = drops[pid];
+
+        if (rxq[pid] >= 0x18000u || ddrops >= 30u) {
+            stall_ticks[pid]++;
+        } else {
+            stall_ticks[pid] = 0;
+        }
+
+        if (stall_ticks[pid] >= 2 && (now - last_recover_ms[pid] >= 10000)) {
+            stall_ticks[pid] = 0;
+            last_recover_ms[pid] = now;
+            log_msg("WARN: HW pid=%d UDP stall detected (rxq=0x%x drops=+%u), auto-recovering!",
+                    pid, rxq[pid], ddrops);
+
+            pthread_mutex_lock(&g_state_mtx);
+            int vm = g_view_mode;
+            DvrConfig snap = g_cfg;
+            pthread_mutex_unlock(&g_state_mtx);
+
+            if (vm == -1) {
+                if (strcasecmp(snap.quad_decode_mode, "hybrid") == 0) {
+                    Rect r = compute_tile_rect(pid);
+                    hw_play_cam_sub(pid, pid, r.x, r.y, r.w, r.h, snap.hw_solution, snap.hw_buffer_ms);
+                }
+            } else {
+                need_fs_recover = 1;
+            }
+        }
+    }
+
+    if (need_fs_recover) {
+        pthread_mutex_lock(&g_state_mtx);
+        int vm = g_view_mode;
+        pthread_mutex_unlock(&g_state_mtx);
+        if (vm >= 0) apply_view_mode(vm);
+    }
+}
+
 /* ==================== Main ==================== */
 
 int main(int argc, char **argv) {
@@ -2185,6 +2287,7 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
 
     g_start_ms = now_ms();
+    tune_udp_rmem_default();
     yuv_init_lut();
     avformat_network_init();
     av_log_set_level(AV_LOG_ERROR);
@@ -2239,6 +2342,7 @@ int main(int argc, char **argv) {
     int64_t last_status_ms = 0;
     int64_t last_ip_ms = now_ms();
     int64_t last_chrome_ms = now_ms();
+    int64_t last_wdog_ms = now_ms();
 
     log_msg("MAG254-DVRd v2.0 running (%dx%d, quad=%s, fs=%s, sol=%s, bsize=%dms)",
             g_fb.width, g_fb.height, g_cfg.quad_decode_mode, g_cfg.fullscreen_backend,
@@ -2271,6 +2375,11 @@ int main(int argc, char **argv) {
         if (t - last_status_ms >= 1000) {
             write_status_json(g_cached_ip);
             last_status_ms = t;
+        }
+
+        if (t - last_wdog_ms >= 2000) {
+            check_hw_udp_watchdog(t);
+            last_wdog_ms = t;
         }
 
         usleep(100000);

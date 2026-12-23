@@ -5,7 +5,7 @@
 [![Target](https://img.shields.io/badge/Target-Infomir%20MAG254%20(STiH207)-blue.svg)](#технические-характеристики)
 [![Arch](https://img.shields.io/badge/Arch-SH4%20%2F%20ST40%20650MHz-orange.svg)](#архитектура)
 [![Protocols](https://img.shields.io/badge/Protocols-XM%20DVRIP%20%2B%20RTSP-green.svg)](wiki/Protocols-DVRIP-and-RTSP.md)
-[![Version](https://img.shields.io/badge/Firmware-v2.1.3%20(Ver%20227)-brightgreen.svg)](#возможности)
+[![Version](https://img.shields.io/badge/Firmware-v2.1.4%20(Ver%20228)-brightgreen.svg)](#возможности)
 
 ---
 

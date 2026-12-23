@@ -67,9 +67,9 @@ static inline void tsmux_flush(TsMux *m) {
         (void)r;
         m->udp_used = 0;
         m->pkts_since_pace++;
-        if (m->pkts_since_pace >= 32) {
+        if (m->pkts_since_pace >= 8) {
             m->pkts_since_pace = 0;
-            usleep(100);
+            usleep(250);
         }
     }
 }
